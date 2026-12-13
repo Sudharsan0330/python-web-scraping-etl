@@ -1,2 +1,6 @@
 selenium
 pandas
+requests
+Pillow
+mysql-connector-python
+pytest

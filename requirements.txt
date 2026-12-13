@@ -4,3 +4,4 @@ requests
 Pillow
 mysql-connector-python
 pytest
+PySide6

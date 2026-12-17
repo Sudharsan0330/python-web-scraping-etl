@@ -292,3 +292,74 @@ def test_qt_records_model_without_window(settings):
     model.set_frame(None)
     assert model.rowCount() == 0
     assert app is not None
+
+
+def test_stopped_before_start_saves_audit(settings):
+    from cancellation import StopToken
+    token = StopToken()
+    token.request()
+    scraper_factory = Mock()
+    result = ETLPipeline(settings, stop_token=token, scraper_factory=scraper_factory).run(
+        download_images=False, load_to_mysql=True)
+    assert result.summary.status == "stopped"
+    assert result.summary.database_status == "not_attempted"
+    assert Path(result.summary.files["summary_json"]).is_file()
+    scraper_factory.assert_not_called()
+
+
+def test_stop_during_extraction_preserves_partial_raw_csv(settings):
+    from cancellation import StopToken
+    token = StopToken()
+    def factory(_):
+        def scrape():
+            token.request()
+            return SimpleNamespace(records=[book()], failures=[], pages_scraped=1, discovered_count=4)
+        return SimpleNamespace(scrape=scrape)
+    processor = Mock()
+    result = ETLPipeline(settings, stop_token=token, scraper_factory=factory,
+                         processor_factory=processor).run(download_images=False)
+    assert result.summary.status == "stopped"
+    assert result.summary.scrape_unattempted_count == 3
+    assert len(pd.read_csv(result.summary.files["raw_csv"])) == 1
+    processor.assert_not_called()
+
+
+def test_stop_during_image_work_keeps_inventory(settings):
+    from cancellation import StopToken
+    token = StopToken()
+    def factory(settings):
+        processor = ImageProcessor(settings)
+        token.request()
+        return processor
+    result = ETLPipeline(settings, stop_token=token, scraper_factory=fake_scraper([book()]),
+                         image_factory=factory).run(download_images=True)
+    assert result.summary.status == "stopped"
+    assert result.summary.images_stopped == 1
+    assert result.processed.iloc[0]["image_status"] == "stopped"
+    assert Path(result.summary.files["processed_csv"]).exists()
+
+
+def test_database_stop_rolls_back_uncommitted_batches(settings, db_config):
+    from cancellation import StopToken, PipelineStopped
+    token = StopToken()
+    connection, cursor = mock_database()
+    def execute(sql, params=None):
+        if sql.startswith("INSERT"):
+            token.request()
+    cursor.execute.side_effect = execute
+    loader = DatabaseLoader(settings, db_config, connect=Mock(return_value=connection))
+    loader.set_stop_token(token)
+    frame = DataProcessor(settings).process([book(), book("def456")]).processed
+    with pytest.raises(PipelineStopped):
+        loader.load(frame)
+    connection.rollback.assert_called_once()
+    assert connection.commit.call_count == 1
+    connection.close.assert_called_once()
+
+
+def test_stop_token_interrupts_retry_wait():
+    from cancellation import StopToken, PipelineStopped
+    token = StopToken()
+    token.request()
+    with pytest.raises(PipelineStopped):
+        token.wait(30)

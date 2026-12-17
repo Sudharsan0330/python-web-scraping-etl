@@ -229,3 +229,13 @@ The test suite covers configuration, logger setup, data transformation, invalid 
 ## License
 
 MIT. See the [LICENSE](LICENSE) file for details.
+
+### Dashboard run controls
+
+- **Start New:** starts a fresh run using the current configuration. Each run receives its own ID and output directories.
+- **Stop Pipeline:** requests a cooperative stop. The UI displays `Stopping...` until active operations have returned or timed out and worker resources have been released. Stop is not a forced termination.
+- **Reset:** clears the dashboard metrics, preview, displayed logs and run selection; restores the initial configuration. It does not delete files or database records. Reset and Start New are disabled during a run.
+
+Stopped runs retain completed CSV files and images and write a run-specific summary. When extraction stops early, the raw CSV contains only the records successfully collected so far. Unattempted records are counted separately; they are not classified as scraping failures. If image processing stops, the exported inventory identifies unprocessed images as `stopped`. A requested stop before the MySQL data commit rolls back uncommitted data batches where the server confirms rollback; previously committed records are not undone. A stop requested during an already-started commit may arrive too late to prevent completion. MySQL table creation may persist because DDL commits separately.
+
+The GUI waits for active Selenium or HTTP operations and their configured timeouts rather than forcibly destroying threads. Start New becomes available only after all workers finish.

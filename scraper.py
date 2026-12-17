@@ -2,7 +2,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from threading import Lock
-from time import monotonic, sleep
+from time import monotonic
 from urllib.parse import urldefrag, urljoin, urlsplit
 
 from selenium import webdriver
@@ -11,6 +11,7 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
+from cancellation import PipelineStopped, StopToken
 from config import ScraperConfig, config
 from logging_utils import setup_logger
 
@@ -30,14 +31,15 @@ class ScrapeResult:
 class NavigationLimiter:
     """Control the interval between navigation attempts across workers."""
 
-    def __init__(self, interval: float):
+    def __init__(self, interval: float, stop_token=None):
         self.interval = interval
+        self.stop_token = stop_token or StopToken()
         self._next = 0.0
         self._lock = Lock()
 
     def wait(self):
         with self._lock:
-            sleep(max(0.0, self._next - monotonic()))
+            self.stop_token.wait(self._next - monotonic())
             self._next = monotonic() + self.interval
 
 
@@ -81,8 +83,13 @@ class BookScraper:
     def __init__(self, settings: ScraperConfig = config):
         self.settings = settings
         self.logger = setup_logger(settings)
-        self.limiter = NavigationLimiter(settings.request_delay)
+        self.stop_token = StopToken()
+        self.limiter = NavigationLimiter(settings.request_delay, self.stop_token)
         self.source = urlsplit(settings.base_url)
+
+    def set_stop_token(self, token):
+        self.stop_token = token
+        self.limiter.stop_token = token
 
     def _source_url(self, base: str, href: str) -> str:
         if not href:
@@ -96,13 +103,17 @@ class BookScraper:
         return url
 
     def _navigate(self, driver, url: str):
+        self.stop_token.check()
         self._source_url(self.settings.base_url, url)
         self.limiter.wait()
+        self.stop_token.check()
         driver.get(url)
+        self.stop_token.check()
         self._source_url(self.settings.base_url, driver.current_url)
 
     def _retry(self, session, operation, url: str):
         for attempt in range(1, self.settings.max_retries + 1):
+            self.stop_token.check()
             try:
                 return operation(session.get(), url)
             except (WebDriverException, ScrapeError) as exc:
@@ -111,13 +122,20 @@ class BookScraper:
                     attempt, self.settings.max_retries, url, exc
                 )
                 session.close()
+                self.stop_token.check()
                 if attempt == self.settings.max_retries:
                     raise ScrapeError(f"{url}: {exc}") from exc
-                sleep(self.settings.retry_delay * attempt)
+                self.stop_token.wait(self.settings.retry_delay * attempt)
+
+    def _until(self, wait, condition):
+        def checked(driver):
+            self.stop_token.check()
+            return condition(driver)
+        return wait.until(checked)
 
     def _listing_page(self, driver, url: str):
         self._navigate(driver, url)
-        links = WebDriverWait(driver, self.settings.explicit_wait).until(
+        links = self._until(WebDriverWait(driver, self.settings.explicit_wait),
             EC.presence_of_all_elements_located(
                 (By.CSS_SELECTOR, "article.product_pod h3 a")
             )
@@ -141,11 +159,14 @@ class BookScraper:
         unique_urls = {}
         with BrowserSession(self.settings, self.logger) as session:
             while page_url and len(visited) < self.settings.max_pages:
+                if self.stop_token.requested:
+                    break
                 if page_url in visited:
                     raise ScrapeError(f"Pagination cycle: {page_url}")
-                urls, next_url = self._retry(
-                    session, self._listing_page, page_url
-                )
+                try:
+                    urls, next_url = self._retry(session, self._listing_page, page_url)
+                except PipelineStopped:
+                    break
                 visited.add(page_url)
                 unique_urls.update(dict.fromkeys(urls))
                 self.logger.info(
@@ -163,10 +184,10 @@ class BookScraper:
     def _product_page(self, driver, url: str):
         self._navigate(driver, url)
         wait = WebDriverWait(driver, self.settings.explicit_wait)
-        title = wait.until(EC.visibility_of_element_located(
+        title = self._until(wait, EC.visibility_of_element_located(
             (By.CSS_SELECTOR, ".product_main h1")
         )).text.strip()
-        rows = wait.until(EC.presence_of_all_elements_located(
+        rows = self._until(wait, EC.presence_of_all_elements_located(
             (By.CSS_SELECTOR, "table.table-striped tr")
         ))
         details = {
@@ -198,10 +219,14 @@ class BookScraper:
         records, failures = [], []
         with BrowserSession(self.settings, self.logger) as session:
             for url in urls:
+                if self.stop_token.requested:
+                    break
                 try:
                     record = self._retry(session, self._product_page, url)
                     records.append(record)
                     self.logger.info("Extracted: %s", record["title"])
+                except PipelineStopped:
+                    break
                 except ScrapeError as exc:
                     failures.append({"product_url": url, "error": str(exc)})
                     self.logger.error("Product extraction failed: %s", exc)
@@ -210,6 +235,8 @@ class BookScraper:
     def scrape(self) -> ScrapeResult:
         self.settings.create_directories()
         urls, pages = self.discover_urls()
+        if self.stop_token.requested:
+            return ScrapeResult([], [], pages, len(urls))
         if not urls:
             raise ScrapeError("No products discovered")
         workers = min(self.settings.max_workers, len(urls))

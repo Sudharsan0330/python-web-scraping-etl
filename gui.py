@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from cancellation import StopToken
 from config import ScraperConfig, config
 from database import DatabaseConfig
 from etl_pipeline import ETLPipeline, PipelineResult
@@ -42,6 +43,9 @@ QPushButton { background: #263b55; border: 1px solid #3f5470; border-radius: 6px
 QPushButton:hover { background: #345271; }
 QPushButton#primary { background: #2563eb; border-color: #3b82f6; color: white; }
 QPushButton#primary:hover { background: #3475f2; }
+QPushButton#stop { background: #a52d3b; border-color: #d54855; color: white; }
+QPushButton#stop:hover { background: #c33a47; }
+QPushButton#stop:disabled { background: #1e293b; color: #78879b; border-color: #29384d; }
 QPushButton:disabled, QLineEdit:disabled, QSpinBox:disabled, QCheckBox:disabled { color: #78879b; }
 QPushButton:disabled { background: #1e293b; border-color: #29384d; }
 QProgressBar { background: #0c1422; border: 1px solid #34445b; border-radius: 6px; text-align: center; min-height: 23px; }
@@ -90,6 +94,7 @@ class PipelineWorker(QObject):
         self.load_mysql = load_mysql
         self.db_config = db_config
         self.pipeline_factory = pipeline_factory
+        self.stop_token = StopToken()
 
     @Slot()
     def run(self):
@@ -101,6 +106,7 @@ class PipelineWorker(QObject):
             pipeline = self.pipeline_factory(
                 self.settings, db_config=self.db_config,
                 progress_callback=self.progress.emit,
+                stop_token=self.stop_token,
             )
             result = pipeline.run(download_images=self.download_images,
                                   load_to_mysql=self.load_mysql)
@@ -174,6 +180,8 @@ class MainWindow(QMainWindow):
         self._thread: QThread | None = None
         self._worker: PipelineWorker | None = None
         self._last_result: PipelineResult | None = None
+        self._stop_requested = False
+        self._run_token: StopToken | None = None
         self.setWindowTitle("Web Scraping & ETL Studio")
         self.resize(1180, 820)
         self.setMinimumSize(800, 660)
@@ -247,13 +255,23 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.config_group)
 
         actions = QHBoxLayout()
-        self.start_button = QPushButton("Start pipeline")
+        self.start_button = QPushButton("Start New")
         self.start_button.setObjectName("primary")
         self.start_button.clicked.connect(self.start_run)
+        self.start_button.setToolTip("Start a fresh run with the current settings")
+        self.stop_button = QPushButton("Stop Pipeline")
+        self.stop_button.setObjectName("stop")
+        self.stop_button.setEnabled(False)
+        self.stop_button.clicked.connect(self.stop_run)
+        self.reset_button = QPushButton("Reset")
+        self.reset_button.setToolTip("Reset dashboard and settings; existing files are retained")
+        self.reset_button.clicked.connect(self.reset_dashboard)
         self.open_output_button = QPushButton("Open output folder")
         self.open_output_button.setEnabled(False)
         self.open_output_button.clicked.connect(self.open_output_folder)
         actions.addWidget(self.start_button)
+        actions.addWidget(self.stop_button)
+        actions.addWidget(self.reset_button)
         actions.addWidget(self.open_output_button)
         actions.addStretch()
         self.status = QLabel("Ready")
@@ -308,6 +326,45 @@ class MainWindow(QMainWindow):
         logs_layout.addWidget(self.logs, 1)
         self.tabs.addTab(logs_page, "Execution logs")
 
+    def _clear_dashboard(self):
+        self._last_result = None
+        self._stop_requested = False
+        for label in self._metric_labels.values():
+            label.setText("--")
+        self.model.set_frame(None)
+        self.preview_note.setText("No records yet. Run the pipeline to preview validated data.")
+        self.files_list.clear()
+        self.run_details.clear()
+        self.logs.clear()
+        self.progress_bar.setValue(0)
+        self.status.setText("Ready")
+        self.stage_label.setText("Stage progress, not per-record completion. Metrics update when the run returns.")
+        self.open_output_button.setEnabled(False)
+        self.tabs.setCurrentIndex(0)
+
+    @Slot()
+    def reset_dashboard(self):
+        if self._thread is not None:
+            return
+        self._clear_dashboard()
+        self.pages.setValue(self.settings.max_pages)
+        self.workers.setValue(self.settings.max_workers)
+        self.headless.setChecked(self.settings.headless)
+        self.images.setChecked(True)
+        self.mysql.setChecked(False)
+
+    @Slot()
+    def stop_run(self):
+        # Do not queue a slot on the busy worker thread: Event is thread-safe.
+        if self._thread is None or self._run_token is None or self._stop_requested:
+            return
+        self._stop_requested = True
+        self._run_token.request()
+        self.stop_button.setEnabled(False)
+        self.status.setText("Stopping...")
+        self.stage_label.setText("Stop requested. Waiting for active operations to finish or time out.")
+        self.logs.appendPlainText("Stop requested by user. Saved output files will be retained.")
+
     @Slot()
     def start_run(self):
         if self._thread is not None:
@@ -320,19 +377,14 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Configuration required",
                                 "Check the pipeline settings. For MySQL, set valid MYSQL_* environment variables before launching the application.")
             return
-        self._last_result = None
-        for label in self._metric_labels.values():
-            label.setText("--")
-        self.model.set_frame(None)
+        self._clear_dashboard()
         self.preview_note.setText("Run in progress...")
-        self.files_list.clear()
-        self.run_details.clear()
-        self.logs.clear()
-        self.progress_bar.setValue(0)
         self.status.setText("Running")
         self.stage_label.setText("Initialising pipeline...")
         self.config_group.setEnabled(False)
         self.start_button.setEnabled(False)
+        self.stop_button.setEnabled(True)
+        self.reset_button.setEnabled(False)
         self.open_output_button.setEnabled(False)
         self.tabs.setCurrentIndex(2)
 
@@ -350,10 +402,13 @@ class MainWindow(QMainWindow):
         thread.finished.connect(self.on_thread_finished)
         thread.finished.connect(thread.deleteLater)
         self._thread, self._worker = thread, worker
+        self._run_token = worker.stop_token
         thread.start()
 
     @Slot(str, int, str)
     def on_progress(self, stage, percentage, message):
+        if self._stop_requested:
+            return
         self.progress_bar.setValue(max(0, min(100, percentage)))
         self.stage_label.setText(f"{stage.replace('_', ' ').title()} | {message}")
 
@@ -376,15 +431,22 @@ class MainWindow(QMainWindow):
                    f"Duration: {summary.duration_seconds:.2f} seconds",
                    f"Pages scraped: {summary.pages_scraped}",
                    f"Scrape failures: {summary.scrape_failed_count}",
+                   f"Not attempted (stop): {summary.scrape_unattempted_count}",
                    f"Invalid / duplicate records: {summary.invalid_count} / {summary.duplicate_count}",
-                   f"Images missing / failed / skipped: {summary.images_missing} / {summary.images_failed} / {summary.images_skipped}",
+                   f"Images missing / failed / skipped / stopped: {summary.images_missing} / {summary.images_failed} / {summary.images_skipped} / {summary.images_stopped}",
                    f"MySQL: {summary.database_status} | Submitted: {summary.database_submitted_count}"]
         details.extend(f"Warning: {warning}" for warning in summary.warnings)
         if summary.error:
             details.append(f"Error: {summary.error}")
         self.run_details.setPlainText("\n".join(details))
-        self.status.setText(summary.status.replace("_", " ").title())
-        self.stage_label.setText(summary.error or f"Run finished in {summary.duration_seconds:.2f} seconds.")
+        stopped = summary.status == "stopped"
+        self.status.setText("Stopped by user" if stopped else summary.status.replace("_", " ").title())
+        if stopped:
+            self.stage_label.setText(f"Stopped safely after {summary.duration_seconds:.2f} seconds. Saved files retained.")
+        else:
+            if result.successful:
+                self.progress_bar.setValue(100)
+            self.stage_label.setText(summary.error or f"Run finished in {summary.duration_seconds:.2f} seconds.")
         self.tabs.setCurrentIndex(1 if summary.status != "completed" else 0)
 
     @Slot(str)
@@ -399,8 +461,12 @@ class MainWindow(QMainWindow):
     def on_thread_finished(self):
         self._worker = None
         self._thread = None
+        self._run_token = None
+        self._stop_requested = False
         self.config_group.setEnabled(True)
         self.start_button.setEnabled(True)
+        self.stop_button.setEnabled(False)
+        self.reset_button.setEnabled(True)
         self.open_output_button.setEnabled(bool(self._last_result and self._last_result.summary.files))
 
     def _open_path(self, path: Path):
@@ -423,10 +489,9 @@ class MainWindow(QMainWindow):
             self._open_path(Path(preferred).parent)
 
     def closeEvent(self, event):
-        # The existing pipeline does not support cooperative cancellation.
         # Never destroy a QThread while its browser/database work is running.
         if self._thread is not None:
-            QMessageBox.information(self, "Pipeline running", "The pipeline is still running. Close the application after it finishes.")
+            QMessageBox.information(self, "Pipeline running", "Use Stop Pipeline, then wait for the run to finish stopping before closing.")
             event.ignore()
             return
         event.accept()

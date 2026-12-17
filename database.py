@@ -16,6 +16,7 @@ from typing import Callable
 import pandas as pd
 from pandas.api.types import is_bool
 
+from cancellation import PipelineStopped, StopToken
 from config import ScraperConfig, config
 from logging_utils import setup_logger
 from data_processor import PROCESSED_COLUMNS
@@ -236,8 +237,13 @@ class DatabaseLoader:
         self.db = db_config if db_config is not None else DatabaseConfig.from_env()
         self.logger = setup_logger(settings)
         self._connect = connect if connect is not None else _connect
+        self.stop_token = StopToken()
+
+    def set_stop_token(self, token):
+        self.stop_token = token
 
     def load(self, processed: pd.DataFrame) -> DatabaseLoadResult:
+        self.stop_token.check()
         rows = prepare_rows(processed)
         if not rows:
             self.logger.info("MySQL load skipped: no validated records")
@@ -251,6 +257,7 @@ class DatabaseLoader:
                 connection_timeout=self.db.connection_timeout,
                 charset="utf8mb4", autocommit=False,
             )
+            self.stop_token.check()
             cursor = connection.cursor()
             cursor.execute("SET SESSION time_zone = '+00:00'")
             # DDL commits separately in MySQL; only the DML batches are atomic.
@@ -258,6 +265,7 @@ class DatabaseLoader:
             connection.commit()
             connection.start_transaction()
             for offset in range(0, len(rows), self.db.batch_size):
+                self.stop_token.check()
                 batch = rows[offset:offset+self.db.batch_size]
                 params = tuple(value for row in batch for value in row)
                 cursor.execute(build_upsert_sql(len(batch)), params)
@@ -265,7 +273,16 @@ class DatabaseLoader:
                 batches += 1
                 self.logger.info("MySQL batch %d | Submitted: %d | Affected: %d",
                                  batches, len(batch), cursor.rowcount)
+            self.stop_token.check()
             connection.commit()
+        except PipelineStopped:
+            if connection is not None:
+                try:
+                    connection.rollback()
+                except Exception as exc:
+                    raise DatabaseLoadError("MySQL rollback could not be confirmed.") from exc
+            self.logger.info("MySQL load cancelled before data commit")
+            raise
         except Exception as exc:
             if connection is not None:
                 try:

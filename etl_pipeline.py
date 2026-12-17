@@ -17,6 +17,7 @@ from uuid import uuid4
 
 import pandas as pd
 
+from cancellation import PipelineStopped, StopToken
 from config import ScraperConfig, config
 from logging_utils import setup_logger
 from data_processor import DataProcessor, RAW_COLUMNS
@@ -70,6 +71,7 @@ class PipelineSummary:
     discovered_count: int = 0
     extracted_count: int = 0
     scrape_failed_count: int = 0
+    scrape_unattempted_count: int = 0
     accepted_count: int = 0
     rejected_count: int = 0
     invalid_count: int = 0
@@ -79,6 +81,7 @@ class PipelineSummary:
     images_missing: int = 0
     images_failed: int = 0
     images_skipped: int = 0
+    images_stopped: int = 0
     database_status: str = "not_requested"
     database_submitted_count: int = 0
     database_affected_rows: int = 0
@@ -112,7 +115,8 @@ class ETLPipeline:
                  scraper_factory: Callable = _make_scraper,
                  processor_factory: Callable = DataProcessor,
                  image_factory: Callable = ImageProcessor,
-                 database_factory: Callable = DatabaseLoader):
+                 database_factory: Callable = DatabaseLoader,
+                 stop_token: StopToken | None = None):
         self.settings = settings
         self.db_config = db_config
         self.logger = setup_logger(settings)
@@ -121,6 +125,13 @@ class ETLPipeline:
         self.processor_factory = processor_factory
         self.image_factory = image_factory
         self.database_factory = database_factory
+        self.stop_token = stop_token or StopToken()
+
+    def _cancellable(self, component):
+        setter = getattr(component, "set_stop_token", None)
+        if setter is not None:
+            setter(self.stop_token)
+        return component
 
     def _progress(self, summary: PipelineSummary, stage: str,
                   percentage: int, message: str) -> None:
@@ -164,8 +175,9 @@ class ETLPipeline:
         final_data = None
         try:
             self.settings.create_directories()
+            self.stop_token.check()
             self._progress(summary, "extract", 5, "Discovering and scraping product pages")
-            scraped = self.scraper_factory(self.settings).scrape()
+            scraped = self._cancellable(self.scraper_factory(self.settings)).scrape()
             summary.pages_scraped = scraped.pages_scraped
             summary.discovered_count = scraped.discovered_count
             summary.extracted_count = len(scraped.records)
@@ -174,12 +186,16 @@ class ETLPipeline:
                          pd.DataFrame.from_records(scraped.records, columns=RAW_COLUMNS))
             self._export(summary, "scrape_failures_csv", rejected_dir / "scrape_failures.csv",
                          pd.DataFrame.from_records(scraped.failures, columns=["product_url", "error"]))
+            if self.stop_token.requested:
+                summary.scrape_unattempted_count = max(0, summary.discovered_count - summary.extracted_count - summary.scrape_failed_count)
+                self.stop_token.check()
             if summary.discovered_count != summary.extracted_count + summary.scrape_failed_count:
                 raise RuntimeError("Scraping reconciliation failed")
             if summary.scrape_failed_count:
                 summary.warnings.append(f"{summary.scrape_failed_count} product pages failed to scrape")
 
             self._progress(summary, "transform", 35, "Cleaning and validating raw records")
+            self.stop_token.check()
             transformed = self.processor_factory(self.settings).process(scraped.records)
             summary.accepted_count = transformed.accepted_count
             summary.rejected_count = transformed.rejected_count
@@ -195,19 +211,21 @@ class ETLPipeline:
                 raise RuntimeError("Transformation reconciliation failed")
             if summary.rejected_count:
                 summary.warnings.append(f"{summary.rejected_count} records rejected (including duplicates)")
+            self.stop_token.check()
             if not summary.accepted_count:
                 raise RuntimeError("No valid records available; no database load attempted")
 
             self._progress(summary, "images", 60, "Processing product images" if download_images
                            else "Image downloading disabled")
             if download_images:
-                images = self.image_factory(self.settings).process(final_data)
+                images = self._cancellable(self.image_factory(self.settings)).process(final_data)
                 enriched = images.processed
                 summary.images_downloaded = images.downloaded_count
                 summary.images_missing = images.missing_count
                 summary.images_failed = images.failed_count
+                summary.images_stopped = getattr(images, "stopped_count", 0)
                 if (len(enriched) != summary.accepted_count or
-                        summary.images_downloaded + summary.images_missing + summary.images_failed
+                        summary.images_downloaded + summary.images_missing + summary.images_failed + summary.images_stopped
                         != summary.accepted_count):
                     raise RuntimeError("Image processing reconciliation failed")
                 final_data = enriched
@@ -228,10 +246,12 @@ class ETLPipeline:
             final_data = final_data.reindex(columns=[*transformed.processed.columns, *IMAGE_COLUMNS])
             self._export(summary, "processed_csv", processed_dir / "processed_books.csv", final_data)
 
+            self.stop_token.check()
             self._progress(summary, "load", 90, "Loading MySQL" if load_to_mysql else "MySQL loading disabled")
             if load_to_mysql:
+                self.stop_token.check()
                 summary.database_status = "running"
-                db = self.database_factory(self.settings, db_config=self.db_config)
+                db = self._cancellable(self.database_factory(self.settings, db_config=self.db_config))
                 result = db.load(final_data)
                 summary.database_submitted_count = result.submitted_count
                 summary.database_affected_rows = result.affected_rows
@@ -241,8 +261,18 @@ class ETLPipeline:
                 summary.database_status = "completed"
                 if summary.database_submitted_count != summary.accepted_count:
                     raise RuntimeError("Database submitted count does not match accepted records")
+            if not load_to_mysql:
+                self.stop_token.check()
             summary.status = "completed_with_warnings" if summary.warnings else "completed"
             self._progress(summary, "complete", 100, "Pipeline finished")
+        except PipelineStopped:
+            summary.status = "stopped"
+            if summary.database_status == "pending":
+                summary.database_status = "not_attempted"
+            elif summary.database_status == "running":
+                summary.database_status = "stopped_before_commit"
+            summary.warnings.append("Stopped by user; any saved files have been retained.")
+            self.logger.info("Run %s stopped by user at %s", run_id, summary.stage)
         except Exception as exc:
             failed_stage = summary.stage
             summary.status = "failed"
